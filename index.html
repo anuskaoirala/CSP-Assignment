@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>OSINT Lookup</title>
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.3/dist/leaflet.css"/>
+<script src="https://unpkg.com/leaflet@1.9.3/dist/leaflet.js"></script>
+
+<style>
+:root{
+  --card:#fff;
+  --accent:#2563eb;
+  --accent2:#6d28d9;
+  font-family: Inter, system-ui, sans-serif;
+}
+
+body{
+  margin:0;
+  background:#f6f8fb;
+  height:100vh;
+  overflow:hidden; /* 🔒 CRITICAL */
+}
+
+.wrap{
+  max-width:1250px;
+  margin:20px auto;
+  padding:20px;
+  height:calc(100vh - 40px);
+  display:flex;
+  flex-direction:column;
+}
+
+.card{
+  background:#fff;
+  padding:16px;
+  border-radius:12px;
+  margin-bottom:16px;
+}
+
+.tabs{display:flex;gap:8px;margin-bottom:12px}
+.tab{
+  padding:8px 12px;
+  border-radius:10px;
+  border:1px solid #ddd;
+  cursor:pointer;
+  font-weight:700
+}
+.tab.active{
+  background:linear-gradient(90deg,var(--accent),var(--accent2));
+  color:#fff;border:none
+}
+
+.search-row{display:flex;gap:10px}
+.search-row input{
+  flex:1;padding:12px;border-radius:10px;border:1px solid #ddd
+}
+.search-row button{
+  background:var(--accent);
+  color:#fff;border:none;padding:12px;
+  border-radius:10px;font-weight:700
+}
+
+/* ====== MAIN LAYOUT FIX ====== */
+.hero{
+  display:flex;
+  gap:20px;
+  flex:1;
+  overflow:hidden; /*  prevents push */
+}
+
+.left{
+  flex:1;
+  overflow-y:auto; /* ✅ scrolls internally */
+  padding-right:6px;
+}
+
+.right{
+  width:360px;
+  flex-shrink:0;
+  position:sticky;
+  top:0;
+  align-self:flex-start;
+}
+
+/* ====== OUTPUT BOXES ====== */
+pre{
+  background:#071029;
+  color:#e7f0ff;
+  padding:12px;
+  border-radius:8px;
+  font-size:13px;
+  line-height:1.4;
+  max-height:220px; /*  hard limit */
+  overflow:auto;
+}
+
+/* ====== MAP ====== */
+#map{
+  height:240px;
+  border-radius:10px;
+  border:1px solid #ddd;
+}
+
+/* ====== USERNAME ====== */
+.user-result{
+  padding:8px 10px;
+  border-radius:6px;
+  margin-bottom:6px;
+  display:flex;
+  justify-content:space-between;
+  font-size:14px
+}
+.user-found{background:#e8f5e9;border-left:4px solid #22c55e}
+.user-notfound{background:#fef2f2;border-left:4px solid #ef4444}
+</style>
+</head>
+
+<body>
+<div class="wrap">
+
+<!-- SEARCH -->
+<div class="card">
+  <div class="tabs">
+    <div class="tab active" data-type="domain">Domain</div>
+    <div class="tab" data-type="ip">IP</div>
+    <div class="tab" data-type="email">Email</div>
+    <div class="tab" data-type="username">Username</div>
+  </div>
+
+  <div class="search-row">
+    <input id="query" placeholder="Enter domain (example.com)">
+    <button id="searchBtn">Run OSINT Scan</button>
+  </div>
+</div>
+
+<!-- CONTENT -->
+<div class="hero">
+
+<!-- LEFT (SCROLLS) -->
+<div class="left">
+  <div class="card"><b>Target:</b> <span id="summaryTarget">—</span></div>
+  <div class="card"><h4>WHOIS</h4><pre id="whoisOut">—</pre></div>
+  <div class="card"><h4>DNS</h4><pre id="dnsOut">—</pre></div>
+  <div class="card"><h4>SSL / TLS</h4><pre id="sslOut">—</pre></div>
+  <div class="card"><h4>Headers</h4><pre id="headersOut">—</pre></div>
+  <div class="card"><h4>Cookies</h4><pre id="cookiesOut">—</pre></div>
+  <div class="card"><h4>Firewall / WAF</h4><pre id="firewallOut">—</pre></div>
+</div>
+
+<!-- RIGHT (FIXED MAP) -->
+<div class="right">
+  <div class="card">
+    <h4>IP Geolocation</h4>
+    <div id="map"></div>
+    <div><b>IP:</b> <span id="ipVal">—</span></div>
+    <div><b>Country:</b> <span id="countryVal">—</span></div>
+    <div><b>ISP:</b> <span id="ispVal">—</span></div>
+  </div>
+  <div class="card"><h4>Ports</h4><pre id="portsOut">—</pre></div>
+</div>
+
+</div>
+</div>
+
+<script>
+/* MAP */
+const map=L.map("map").setView([20,0],2);
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png").addTo(map);
+let marker=null;
+setTimeout(()=>map.invalidateSize(),300);
+
+function clean(o){return o?JSON.stringify(o,null,2):"—";}
+
+/* Tabs */
+document.querySelectorAll(".tab").forEach(t=>{
+  t.onclick=()=>{
+    document.querySelectorAll(".tab").forEach(x=>x.classList.remove("active"));
+    t.classList.add("active");
+  };
+});
+
+/* DOMAIN */
+async function runDomain(q){
+  summaryTarget.textContent=q;
+  const r=await fetch(`/api/domain?domain=${encodeURIComponent(q)}`).then(r=>r.json());
+
+ let whoisText = clean(r.whois);
+
+if(r.email_patterns){
+  whoisText += "\n\n=== Email Patterns ===\n";
+
+  if(r.email_patterns.patterns && r.email_patterns.patterns.length){
+    whoisText += "Common Patterns:\n";
+    r.email_patterns.patterns.forEach(p=>{
+      whoisText += "- " + p + "\n";
+    });
+  } else {
+    whoisText += "No common patterns detected\n";
+  }
+
+  if(r.email_patterns.emails_found && r.email_patterns.emails_found.length){
+    whoisText += "\nEmails Found on Website:\n";
+    r.email_patterns.emails_found.forEach(e=>{
+      whoisText += "- " + e + "\n";
+    });
+  }
+}
+
+whoisOut.textContent = whoisText;
+
+  dnsOut.textContent=clean(r.dns);
+  sslOut.textContent=clean(r.ssl);
+  headersOut.textContent=clean(r.headers);
+  cookiesOut.textContent=clean(r.cookies);
+  firewallOut.textContent=r.firewall||"—";
+
+  if(r.dns?.A?.length){
+    const ip=r.dns.A[0];
+    ipVal.textContent=ip;
+    const sh=await fetch(`/api/ip?ip=${ip}`).then(r=>r.json());
+    countryVal.textContent=sh.country||"—";
+    ispVal.textContent=sh.isp||"—";
+    portsOut.textContent=clean(sh.ports);
+
+    if(sh.latitude && sh.longitude){
+      if(marker) map.removeLayer(marker);
+      marker=L.marker([sh.latitude,sh.longitude]).addTo(map);
+      map.setView([sh.latitude,sh.longitude],6);
+      map.invalidateSize();
+    }
+  }
+}
+
+/* EMAIL */
+async function runEmail(q){
+  summaryTarget.textContent = q;
+
+  const r = await fetch(`/api/email?email=${encodeURIComponent(q)}`)
+    .then(r => r.json());
+
+  if(r.error){
+    whoisOut.textContent = r.error;
+    return;
+  }
+
+  whoisOut.textContent =
+`Email: ${r.email || "—"}
+Status: ${r.status ?? "—"}
+Disposable: ${r.disposable ?? "—"}
+Free Provider: ${r.free_provider ?? "—"}
+MX Found: ${r.mx_found ?? "—"}
+SMTP Check: ${r.smtp_check ?? "—"}`;
+
+  dnsOut.textContent = "—";
+  sslOut.textContent = "—";
+  headersOut.textContent = "—";
+  cookiesOut.textContent = "—";
+  firewallOut.textContent = "—";
+
+  // reset map side panel
+  ipVal.textContent = "—";
+  countryVal.textContent = "—";
+  ispVal.textContent = "—";
+  portsOut.textContent = "—";
+}
+
+
+
+
+
+/* USERNAME */
+async function runUsername(q){
+  const r = await fetch(`/api/username?user=${encodeURIComponent(q)}`).then(r=>r.json());
+
+  if(!r.results || r.results.length === 0){
+    whoisOut.textContent = "No username results found";
+    return;
+  }
+
+  let html = "";
+  r.results.forEach(site=>{
+    html += `
+      <div class="user-result ${site.exists ? "user-found" : "user-notfound"}">
+        <span>${site.name}</span>
+        <a href="${site.url}" target="_blank">View</a>
+      </div>
+    `;
+  });
+
+  whoisOut.innerHTML = html;
+  dnsOut.textContent = "—";
+  sslOut.textContent = "—";
+  headersOut.textContent = "—";
+  cookiesOut.textContent = "—";
+  firewallOut.textContent = "—";
+}
+
+
+/*IP*/
+
+async function runIP(q){
+  summaryTarget.textContent = q;
+
+  const r = await fetch(`/api/ip?ip=${encodeURIComponent(q)}`).then(r=>r.json());
+
+  whoisOut.textContent = clean(r);
+  dnsOut.textContent = "—";
+  sslOut.textContent = "—";
+  headersOut.textContent = "—";
+  cookiesOut.textContent = "—";
+  firewallOut.textContent = "—";
+
+  ipVal.textContent = r.ip || q;
+  countryVal.textContent = r.country || "—";
+  ispVal.textContent = r.isp || "—";
+  portsOut.textContent = clean(r.ports);
+
+  if(r.latitude && r.longitude){
+    if(marker) map.removeLayer(marker);
+    marker = L.marker([r.latitude, r.longitude]).addTo(map);
+    map.setView([r.latitude, r.longitude], 6);
+    setTimeout(()=>map.invalidateSize(),200);
+  }
+}
+
+
+
+
+/* SEARCH */
+searchBtn.onclick = ()=>{
+  const q = query.value.trim();
+  if(!q) return;
+
+  const type = document.querySelector(".tab.active").dataset.type;
+  summaryTarget.textContent = q;
+
+  if(type === "domain") runDomain(q);
+  else if(type === "ip") runIP(q);
+  else if(type === "email") runEmail(q);
+  else if(type === "username") runUsername(q);
+};
+
+</script>
+</body>
+</html>
